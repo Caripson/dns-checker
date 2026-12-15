@@ -1,524 +1,472 @@
-// DNS Checker JavaScript
-// This file defines a lightweight client-side service for resolving DNS records
-// using DNS-over-HTTPS. More than 20 small utility functions are included to
-// keep the code modular and easy to extend.
+const resolvers = {
+  cloudflare: { name: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query' },
+  google: { name: 'Google', url: 'https://dns.google/resolve' }
+};
+const DNS_TYPES = Object.freeze({ A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33 });
+const typeNames = Object.fromEntries(Object.entries(DNS_TYPES).map(([name, code]) => [code, name]));
+const statusNames = { 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
+const HISTORY_KEY = 'dnsQueryHistory';
+const MAX_HISTORY = 20;
+const DNSBL_ZONE = 'bl.spamcop.net';
+const DNSBL_TEST_IP = '127.0.0.2';
+const dnsCache = new Map();
 
-const MAX_HISTORY_ITEMS = 20;
-const HISTORY_STORAGE_KEY = 'dnsQueryHistory';
+const byId = id => document.getElementById(id);
+const form = byId('lookupForm');
+const domainInput = byId('domainInput');
+const typeSelect = byId('typeSelect');
+const resolverSelect = byId('resolverSelect');
+const submitButton = byId('submitButton');
+const resultBody = byId('resultBody');
+const emptyResult = resultBody.firstElementChild;
+const exportButton = byId('exportButton');
+const modeButtons = document.querySelectorAll('[data-mode]');
+const dateFormat = new Intl.DateTimeFormat('sv-SE', { dateStyle: 'short', timeStyle: 'short' });
+const numberFormat = new Intl.NumberFormat('sv-SE');
 
-const resolvers = [
-  { name: 'Cloudflare', url: 'https://cloudflare-dns.com/dns-query' },
-  { name: 'Google', url: 'https://dns.google/resolve' },
-  { name: 'Quad9', url: 'https://dns.quad9.net/dns-query' }
-];
+let mode = 'dns';
+let history = readHistory();
+let requestId = 0;
+let lastResult = null;
 
-// Initialize the page after DOM is ready
-function init() {
-  getEl('dnsBtn').addEventListener('click', checkDNS);
-
-  const resolverSelect = getEl('resolverSelect');
-  resolvers.forEach(resolver => {
-    const option = document.createElement('option');
-    option.value = resolver.url;
-    option.textContent = resolver.name;
-    resolverSelect.appendChild(option);
-  });
-  // Set Cloudflare as default
-  resolverSelect.value = 'https://cloudflare-dns.com/dns-query';
-
-  getEl('blacklistBtn').addEventListener('click', handleBlacklistCheck);
-  getEl('exportBtn').addEventListener('click', handleExportResults);
-  getEl('clearHistoryBtn').addEventListener('click', () => {
-    if (confirm("Are you sure you want to clear the query history?")) {
-      localStorage.removeItem(HISTORY_STORAGE_KEY);
-      renderHistory();
-    }
-  });
-
-  loadHistory(); // Load and display history on page load
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
 }
 
-document.addEventListener('DOMContentLoaded', init);
-
-// Helper: fetch DOM element by id
-function getEl(id) {
-  return document.getElementById(id);
-}
-
-// Helper: set element text
-function setText(el, text) {
-  el.textContent = text;
-}
-
-// Build URL for the DNS-over-HTTPS request
-function buildDnsQueryUrl(domain, type) {
-  const resolverSelect = getEl('resolverSelect');
-  const resolverUrl = resolverSelect.value;
-  return `${resolverUrl}?name=${encodeURIComponent(domain)}&type=${type}`;
-}
-
-// Fetch DNS records for a domain/type
-function fetchDNS(domain, type) {
-  const url = buildDnsQueryUrl(domain, type);
-  return fetch(url, { headers: { 'Accept': 'application/dns-json' } })
-    .then(res => res.json());
-}
-
-// Parse the answer section into a simple array of strings
-function parseDnsAnswer(data) {
-  if (!data.Answer) return [];
-  return data.Answer.map(a => ({
-    data: a.data.replace(/"/g, ''),
-    ad: typeof a.AD === 'boolean' ? a.AD : null // Store AD flag, null if not present
-  }));
-}
-
-// Display list of DNS records in the results element
-function displayDnsResult(records, duration, recordType) {
-  const list = getEl('results');
-  list.innerHTML = '';
-  if (duration !== undefined) {
-    list.appendChild(createListItem(`Query time: ${typeof duration === 'number' ? duration + ' ms' : duration}`));
-  }
-  if (records.length === 0) {
-    list.appendChild(createListItem('No records found'));
-  } else {
-    records.forEach(record => {
-      let baseDisplayText = record.data;
-      if (record.ad === true) {
-        baseDisplayText += ' (AD ✓)';
-      } else if (record.ad === false) {
-        baseDisplayText += ' (AD ✗)';
-      }
-      // If record.ad is null, no AD status is appended for now
-
-      const listItem = createListItem(baseDisplayText);
-      list.appendChild(listItem);
-
-      if ((recordType === 'A' || recordType === 'AAAA') && (isIPv4(record.data) || isIPv6(record.data))) {
-        const originalText = listItem.textContent; // Save text before adding loading message
-        listItem.textContent += ' (loading GeoIP...)'; // Append loading indicator (plain text)
-
-        fetchGeoIpInfo(record.data)
-          .then(geoData => {
-            if (geoData.status === 'success') {
-              listItem.textContent = `${originalText} - ${geoData.country}, ${geoData.city}, ${geoData.isp}`;
-            } else {
-              listItem.textContent = `${originalText} - GeoIP N/A (${geoData.message || 'Unknown error'})`;
-            }
-          })
-          .catch(error => {
-            listItem.textContent = `${originalText} - GeoIP Fetch Error`;
-            console.error('GeoIP Fetch Error:', error);
-          });
-      }
-    });
-  }
-}
-
-// Render query history from localStorage
-function renderHistory() {
-  const historyListEl = getEl('historyList');
-  historyListEl.innerHTML = ''; // Clear current list
-  const history = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || '[]');
-
-  if (history.length === 0) {
-    historyListEl.appendChild(createListItem("No history yet."));
-    return;
-  }
-
-  history.forEach((item) => { // Removed 'index' as it's not used
-    const listItem = createListItem(
-      `${new Date(item.timestamp).toLocaleString()}: ${item.domain} (${item.type}) via ${item.resolverName}`
-    );
-    listItem.style.marginBottom = '5px';
-
-    const rerunBtn = document.createElement('button');
-    rerunBtn.textContent = 'Re-run';
-    rerunBtn.style.marginLeft = '10px';
-    rerunBtn.className = 'btn'; // Using 'btn' class, can add 'btn-small' if defined in CSS
-    rerunBtn.onclick = () => {
-      getEl('domainInput').value = item.domain;
-      getEl('typeSelect').value = item.type;
-      const resolverSelectEl = getEl('resolverSelect');
-      for (let i = 0; i < resolverSelectEl.options.length; i++) {
-        if (resolverSelectEl.options[i].text === item.resolverName) {
-          resolverSelectEl.value = resolverSelectEl.options[i].value;
-          break;
-        }
-      }
-      checkDNS();
-    };
-    listItem.appendChild(rerunBtn);
-    historyListEl.appendChild(listItem);
-  });
-}
-
-// Load and render history (called on page load)
-function loadHistory() {
-  renderHistory();
-}
-
-// Save a query item to history
-function saveHistory(queryItem) {
-  let history = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || '[]');
-  // Optional: Prevent duplicate consecutive entries
-  // if (history.length > 0 && history[0].domain === queryItem.domain && history[0].type === queryItem.type && history[0].resolverName === queryItem.resolverName) {
-  //   return;
-  // }
-  history.unshift(queryItem);
-  if (history.length > MAX_HISTORY_ITEMS) {
-    history = history.slice(0, MAX_HISTORY_ITEMS);
-  }
-  localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
-  renderHistory();
-}
-
-// Display an error message in the results list
-function displayError(msg, duration) {
-  const list = getEl('results');
-  list.innerHTML = '';
-  if (duration !== undefined) {
-    list.appendChild(createListItem(`Query time: ${typeof duration === 'number' ? duration + ' ms' : duration}`));
-  }
-  list.appendChild(createListItem(msg));
-}
-
-// Retrieve DNS results from cache if available
-function getCachedResult(key) {
-  const val = localStorage.getItem(key);
-  return val ? JSON.parse(val) : null;
-}
-
-// Store DNS results in cache
-function cacheResult(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
-}
-
-// Clear the entire cache
-function clearCache() {
-  localStorage.clear();
-}
-
-// Validate a domain name using a simple regex
-function validateDomain(domain) {
-  return /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain);
-}
-
-// Return selected DNS record type from dropdown
-function getRecordType() {
-  return getEl('typeSelect').value;
-}
-
-// Create an li element with text
-function createListItem(text) {
-  const li = document.createElement('li');
-  li.textContent = text;
-  return li;
-}
-
-// Toggle a loading state on a button or element
-function toggleLoading(show, el) {
-  const target = el || getEl('dnsBtn');
-  if (show) target.classList.add('loading');
-  else target.classList.remove('loading');
-}
-
-// Check DNS for the given input
-function checkDNS() {
-  const domain = getEl('domainInput').value.trim();
-  const type = getRecordType();
-  let lookupDomain = domain;
-
-  // Validate input based on type
-  if (type === 'PTR') {
-    if (!isIPv4(domain) && !isIPv6(domain)) {
-      displayError('Invalid IP address for PTR lookup');
-      // toggleLoading(false); // Not started yet
-      return;
-    }
-    const ptrDomain = formatIpForPtr(domain);
-    if (!ptrDomain) {
-      displayError('Failed to format IP for PTR lookup');
-      // toggleLoading(false); // Not started yet
-      return;
-    }
-    lookupDomain = ptrDomain;
-  } else {
-    // Existing domain validation for non-PTR types
-    if (!validateDomain(domain)) {
-      displayError('Invalid domain');
-      // toggleLoading(false); // Not started yet
-      return;
-    }
-  }
-
-  // Save history item after validation passes
-  const resolverEl = getEl('resolverSelect'); // Ensure resolverEl is defined before use
-  const currentResolverName = resolverEl.options[resolverEl.selectedIndex].text;
-  const historyItem = {
-    domain: domain, // User's original input
-    type: type,
-    resolverName: currentResolverName,
-    timestamp: new Date().toISOString()
-  };
-  saveHistory(historyItem);
-
-  toggleLoading(true); // Start loading indicator
-  // const resolverEl = getEl('resolverSelect'); // Already defined above
-  const selectedResolverName = currentResolverName; // Use already fetched name
-  const cacheKey = `${selectedResolverName}_${domain}_${type}`;
-  const cached = getCachedResult(cacheKey);
-
-  if (cached) {
-    displayDnsResult(cached, "N/A (cached)", type);
-    toggleLoading(false);
-    return;
-  }
-
-  const startTime = performance.now();
-  fetchDNS(lookupDomain, type)
-    .then(parseDnsAnswer)
-    .then(records => {
-      const endTime = performance.now();
-      const duration = (endTime - startTime).toFixed(2);
-      cacheResult(cacheKey, records);
-      displayDnsResult(records, duration, type);
-      toggleLoading(false);
-    })
-    .catch(() => {
-      const endTime = performance.now();
-      const duration = (endTime - startTime).toFixed(2);
-      displayError('Error fetching DNS', duration);
-      toggleLoading(false);
-    });
-}
-
-// Format IPv4/IPv6 address (placeholder for future logic)
-function formatAddress(addr) {
-  return addr;
-}
-
-// Check if a string is IPv4
-function isIPv4(addr) {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(addr);
-}
-
-// Check if a string is IPv6
-function isIPv6(addr) {
-  return /:/.test(addr);
-}
-
-// Fetch GeoIP information for an IP address
-async function fetchGeoIpInfo(ipAddress) {
-  const url = `https://ip-api.com/json/${ipAddress}?fields=status,message,country,city,isp`;
+function normalizeDomain(input) {
   try {
-    const response = await fetch(url);
-    if (!response.ok) {
-      // For ip-api, even with errors, it often returns 200 OK with status="fail" in JSON.
-      // This handles network errors or truly non-OK HTTP statuses.
-      return { status: 'fail', message: `Network error: ${response.statusText}` };
-    }
+    const isUrl = /^https?:\/\//i.test(input);
+    if (!isUrl && /[\s/@:\\?#%]/u.test(input)) return null;
+
+    const name = new URL(isUrl ? input : 'http://' + input).hostname.replace(/\.$/, '');
+    const labels = name.split('.');
+    if (name.length > 253 || labels.length < 2 || /^\d+$/.test(labels.at(-1))) return null;
+
+    return labels.every(label => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(label)) ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+function ipv4Parts(input) {
+  const parts = input.split('.');
+  if (parts.length !== 4 || !parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)) return null;
+  return parts.map(Number);
+}
+
+function formatIpForPtr(input) {
+  const ipv4 = ipv4Parts(input);
+  if (ipv4) return ipv4.reverse().join('.') + '.in-addr.arpa';
+  if (!input.includes(':') || !/^[\da-f:.]+$/i.test(input)) return null;
+
+  try {
+    const normalized = new URL('http://[' + input + ']/').hostname.slice(1, -1);
+    const [left, right] = normalized.split('::');
+    const prefix = left ? left.split(':') : [];
+    const suffix = right ? right.split(':') : [];
+    const zeroes = Array(8 - prefix.length - suffix.length).fill('0');
+    const expanded = [...prefix, ...zeroes, ...suffix].map(part => part.padStart(4, '0')).join('');
+
+    return Array.from(expanded).reverse().join('.') + '.ip6.arpa';
+  } catch {
+    return null;
+  }
+}
+
+async function fetchJson(url, accept) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(url, {
+      headers: { Accept: accept },
+      signal: controller.signal,
+      cache: 'no-store'
+    });
+    if (!response.ok) throw new Error(`Tjänsten svarade med HTTP ${response.status}.`);
     return await response.json();
   } catch (error) {
-    console.error('Fetch GeoIP Error:', error);
-    return { status: 'fail', message: 'Request failed' };
+    if (controller.signal.aborted) throw new Error('Tjänsten svarade inte inom 8 sekunder.');
+    if (error instanceof SyntaxError) throw new Error('Tjänsten skickade ett ogiltigt svar.');
+    if (error instanceof TypeError) throw new Error('Kunde inte nå tjänsten. Kontrollera anslutningen och försök igen.');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
-// Format IP address for PTR lookup
-function formatIpForPtr(ip) {
-  if (isIPv4(ip)) {
-    return ip.split('.').reverse().join('.') + '.in-addr.arpa';
-  } else if (isIPv6(ip)) {
-    let normalizedIp = ip;
-    // Attempt to expand '::'
-    if (ip.includes('::')) {
-      const parts = ip.split('::');
-      let hextetsBefore = parts[0] ? parts[0].split(':').filter(h => h !== '') : [];
-      let hextetsAfter = parts[1] ? parts[1].split(':').filter(h => h !== '') : [];
+async function fetchDns(resolver, name, type) {
+  const url = new URL(resolver.url);
+  url.searchParams.set('name', name);
+  url.searchParams.set('type', type);
+  const data = await fetchJson(url, 'application/dns-json');
+  const answers = data?.Answer ?? [];
+  if (!Number.isInteger(data?.Status) || !Array.isArray(answers) || answers.some(record =>
+    typeof record?.name !== 'string' || typeof record.data !== 'string' ||
+    !Number.isInteger(record.type) || !Number.isInteger(record.TTL) || record.TTL < 0
+  )) throw new Error('Resolverns DNS-svar gick inte att läsa.');
 
-      // Handle edge cases like "::" or "1::" or "::1"
-      if (parts[0] === "" && parts.length > 1 && parts[1] === "") { // "::"
-          hextetsBefore = []; // explicitly empty
-          hextetsAfter = []; // explicitly empty
-      } else if (parts.length > 1 && parts[0] === "") { // "::..."
-          hextetsBefore = [];
-      } else if (parts.length > 1 && parts[1] === "") { // "...::"
-          hextetsAfter = [];
-      }
-
-      const numMissingHextets = 8 - (hextetsBefore.length + hextetsAfter.length);
-      const zeros = Array(numMissingHextets > 0 ? numMissingHextets : 0).fill('0000');
-
-      let combinedHextets = [];
-      if (parts.length === 1) { // No "::"
-        combinedHextets = ip.split(':');
-      } else {
-        combinedHextets = [...hextetsBefore, ...zeros, ...hextetsAfter];
-      }
-      normalizedIp = combinedHextets.join(':');
-    }
-
-    const allNibbles = normalizedIp.split(':').map(hextet => {
-      let paddedHextet = hextet;
-      while (paddedHextet.length < 4 && paddedHextet.length > 0) { // ensure not to overpad empty strings from bad split
-        paddedHextet = '0' + paddedHextet;
-      }
-      if (paddedHextet.length === 0 && normalizedIp.split(':').length < 8) { // Handle cases where split might leave empty strings for valid 0 hextets
-          paddedHextet = '0000';
-      }
-      return paddedHextet;
-    }).join('');
-
-    if (allNibbles.length !== 32) {
-      // console.error("IPv6 normalization failed to produce 32 hex characters:", allNibbles, "from IP:", ip, "normalized to:", normalizedIp);
-      return null; // Failed to normalize correctly
-    }
-
-    return allNibbles.split('').reverse().join('.') + '.ip6.arpa';
-  }
-  return null; // Not a valid IP for PTR
+  return {
+    status: data.Status,
+    truncated: data.TC === true,
+    authenticated: data.AD === true,
+    answers: answers.map(record => ({ name: record.name, type: record.type, ttl: record.TTL, data: record.data }))
+  };
 }
 
-// Reverse IP for DNSBL lookup (currently only IPv4)
-function reverseIpForDnsbl(ip) {
-  if (isIPv4(ip)) {
-    return ip.split('.').reverse().join('.');
+function clearCache() {
+  dnsCache.clear();
+}
+
+async function lookupDns(query) {
+  const key = `${query.resolverKey}:${query.type}:${query.name}`;
+  const cached = dnsCache.get(key);
+  const now = performance.now();
+
+  if (cached && now < cached.expires) {
+    const age = Math.floor((now - cached.time) / 1000);
+    return {
+      reply: { ...cached.reply, answers: cached.reply.answers.map(record => ({ ...record, ttl: record.ttl - age })) },
+      cached: true,
+      duration: null
+    };
   }
+  dnsCache.delete(key);
+  const reply = await fetchDns(query.resolver, query.name, query.type);
+  const time = performance.now();
+  const duration = Math.round(time - now);
+
+  if (reply.truncated) throw new Error('Resolvern skickade ett avkortat DNS-svar. Prova en annan resolver.');
+  if (reply.status !== 0 && reply.status !== 3) {
+    throw new Error(`DNS-frågan misslyckades (${statusNames[reply.status] ?? `kod ${reply.status}`}). Prova en annan resolver eller försök igen.`);
+  }
+
+  const ttl = Math.min(300, ...reply.answers.map(record => record.ttl));
+  if (reply.status === 0 && reply.answers.length && ttl > 0) {
+    if (dnsCache.size >= 100) dnsCache.delete(dnsCache.keys().next().value);
+    dnsCache.set(key, { reply, time, expires: time + ttl * 1000 });
+  }
+  return { reply, cached: false, duration };
+}
+
+async function lookupBlocklist(query) {
+  const name = ip => ipv4Parts(ip).reverse().join('.') + '.' + DNSBL_ZONE;
+  const start = performance.now();
+  const test = fetchDns(query.resolver, name(DNSBL_TEST_IP), 'A');
+  const requested = query.name === DNSBL_TEST_IP ? test : fetchDns(query.resolver, name(query.name), 'A');
+  const [testReply, reply] = await Promise.all([test, requested]);
+  const isPositive = answer => !answer.truncated && answer.status === 0 &&
+    answer.answers.some(record => record.type === DNS_TYPES.A && record.data === DNSBL_TEST_IP);
+
+  // A resolver that cannot see the known test entry cannot confirm a negative result.
+  if (!isPositive(testReply)) {
+    throw new Error('Resolvern kunde inte bekräfta SpamCops testpost. Prova en annan resolver.');
+  }
+  if (!isPositive(reply) && (reply.truncated || reply.status !== 3 || reply.answers.length)) {
+    throw new Error('SpamCop gav inget entydigt svar. Prova en annan resolver eller försök igen.');
+  }
+
+  return { listed: isPositive(reply), duration: Math.round(performance.now() - start) };
+}
+
+function readHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
+    return Array.isArray(saved) ? saved.filter(item => item &&
+      typeof item.domain === 'string' && Object.hasOwn(DNS_TYPES, item.type) &&
+      typeof item.timestamp === 'string' && Number.isFinite(Date.parse(item.timestamp))
+    ).slice(0, MAX_HISTORY) : [];
+  } catch {
+    return [];
+  }
+}
+
+function updateHistory(items) {
+  history = items;
+  try {
+    if (history.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    else localStorage.removeItem(HISTORY_KEY);
+  } catch {
+    // Keep an in-memory history if storage is unavailable or full.
+  }
+  renderHistory();
+}
+
+function renderHistory() {
+  const list = byId('historyList');
+  list.replaceChildren();
+  list.hidden = !history.length;
+  byId('historyEmpty').hidden = Boolean(history.length);
+  byId('clearHistory').hidden = !history.length;
+
+  for (const item of history) {
+    const row = element('li');
+    const button = element('button');
+    button.type = 'button';
+    const body = element('span', undefined, 'history-content');
+    body.append(
+      element('strong', item.domain),
+      element('small', `${item.type} · ${item.resolverName ?? 'Cloudflare'} · ${dateFormat.format(new Date(item.timestamp))}`)
+    );
+    const arrow = element('span', '↗', 'history-arrow');
+    arrow.setAttribute('aria-hidden', 'true');
+    button.append(body, arrow);
+    button.addEventListener('click', () => {
+      setMode('dns');
+      const key = Object.keys(resolvers).find(key => resolvers[key].name === item.resolverName);
+      domainInput.value = item.domain;
+      typeSelect.value = item.type;
+      updateInput();
+      domainInput.focus({ preventScroll: true });
+      form.scrollIntoView({ block: 'nearest' });
+      if (!key) {
+        byId('inputHelp').textContent = 'Välj en av de tillgängliga resolvrarna för att göra om uppslaget.';
+        resolverSelect.focus();
+        return;
+      }
+      resolverSelect.value = key;
+      form.requestSubmit();
+    });
+    row.append(button);
+    list.append(row);
+  }
+}
+
+function saveLookup(query) {
+  const entry = { domain: query.input, type: query.type, resolverName: query.resolver.name, timestamp: new Date().toISOString() };
+  const older = history.filter(item =>
+    item.domain !== entry.domain || item.type !== entry.type || item.resolverName !== entry.resolverName
+  );
+  updateHistory([entry, ...older].slice(0, MAX_HISTORY));
+}
+
+function resetInputError() {
+  domainInput.removeAttribute('aria-invalid');
+  byId('inputError').hidden = true;
+  byId('inputError').textContent = '';
+}
+
+function updateInput() {
+  const reverse = mode === 'dns' && typeSelect.value === 'PTR';
+  const ipInput = mode === 'dnsbl' || reverse;
+  byId('domainLabel').textContent = ipInput ? (reverse ? 'IP-adress' : 'IPv4-adress') : 'Domännamn';
+  domainInput.placeholder = ipInput ? '8.8.8.8' : 'example.com';
+  byId('inputHelp').textContent = mode === 'dnsbl'
+    ? 'Kontrollera om en IPv4-adress är listad hos SpamCop.'
+    : reverse ? 'Ange en IPv4- eller IPv6-adress för omvänd DNS.' : 'Du kan också klistra in en webbadress.';
+  resetInputError();
+}
+
+function setBusy(busy) {
+  submitButton.disabled = busy;
+  byId('submitLabel').textContent = busy ? 'Söker …' : mode === 'dns' ? 'Slå upp' : 'Kontrollera';
+}
+
+function showEmpty() {
+  lastResult = null;
+  exportButton.hidden = true;
+  resultBody.replaceChildren(emptyResult);
+  byId('announcement').textContent = '';
+}
+
+function setMode(nextMode) {
+  if (nextMode === mode) return;
+
+  mode = nextMode;
+  requestId++;
+  for (const button of modeButtons) button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
+  byId('typeField').hidden = mode !== 'dns';
+  byId('dnsExamples').hidden = mode !== 'dns';
+  byId('dnsblExamples').hidden = mode !== 'dnsbl';
+  updateInput();
+  setBusy(false);
+  showEmpty();
+}
+
+function resultMeta(query, result) {
+  const meta = element('div', undefined, 'result-meta');
+  meta.append(element('strong', query.input), element('span', query.type, 'badge'));
+  meta.append(element('span', query.resolver.name));
+  if (result.cached) meta.append(element('span', '· Från cache'));
+  else if (Number.isFinite(result.duration)) meta.append(element('span', `· ${numberFormat.format(result.duration)} ms`));
+  return meta;
+}
+
+function renderResult(result, message, tone, records) {
+  const meta = resultMeta(result.query, result);
+  resultBody.replaceChildren(meta);
+  if (result.reply?.authenticated) meta.append(element('span', 'DNSSEC-validerat', 'badge'));
+  if (message) resultBody.append(element('p', message, `notice ${tone}`));
+  if (records?.length) resultBody.append(renderRecords(records));
+  byId('announcement').textContent = message || `${records.length} DNS-poster hittades.`;
+}
+
+function renderRecords(records) {
+  const table = element('table', undefined, 'result-table');
+  const header = table.createTHead().insertRow();
+  for (const title of ['Typ', 'Värde och namn', 'TTL']) {
+    const cell = element('th', title);
+    cell.scope = 'col';
+    header.append(cell);
+  }
+
+  const body = table.createTBody();
+  for (const record of records) {
+    const row = body.insertRow();
+    row.insertCell().append(element('span', typeNames[record.type] ?? `TYPE${record.type}`, 'badge'));
+    const value = row.insertCell();
+    value.append(element('code', record.data), element('span', record.name, 'record-owner'));
+    const ttl = row.insertCell();
+    ttl.className = 'ttl';
+    ttl.textContent = `${numberFormat.format(record.ttl)} s`;
+
+    if (record.type === DNS_TYPES.A || record.type === DNS_TYPES.AAAA) addGeoLookup(value, record.data);
+  }
+  return table;
+}
+
+function addGeoLookup(cell, ip) {
+  const url = new URL(encodeURIComponent(ip), 'https://ip.guide/');
+  const button = element('button', 'Visa IP-info', 'text-button geo-button');
+  const detail = element('span', '', 'geo-detail');
+  button.type = 'button';
+  detail.setAttribute('role', 'status');
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    detail.textContent = 'Hämtar IP-info …';
+    try {
+      const data = await fetchJson(url, 'application/json');
+      const location = [data.location?.city, data.location?.country].filter(Boolean).join(', ');
+      const network = data.network?.autonomous_system?.organization;
+      detail.textContent = [location, network].filter(Boolean).join(' · ') || 'IP Guide saknar plats- och nätinformation.';
+      button.textContent = 'IP-info hämtad';
+    } catch {
+      detail.textContent = 'IP Guide kunde inte svara. Försök igen.';
+      button.disabled = false;
+    }
+  });
+  cell.append(button, detail);
+}
+
+function describeDnsResult(query, reply) {
+  if (reply.status === 3) {
+    return reply.answers.length
+      ? 'Aliasets målnamn finns inte (NXDOMAIN).'
+      : 'Namnet finns inte enligt resolvern (NXDOMAIN).';
+  }
+  if (!reply.answers.some(record => record.type === DNS_TYPES[query.type])) {
+    return `Resolvern svarade, men hittade inga ${query.type}-poster för namnet.`;
+  }
+  return '';
+}
+
+function readQuery() {
+  const input = domainInput.value.trim();
+  const type = mode === 'dns' ? typeSelect.value : 'DNSBL';
+  const resolverKey = resolverSelect.value;
+  let name;
+  let error;
+  if (type === 'PTR') {
+    name = formatIpForPtr(input);
+    error = 'Ange en giltig IPv4- eller IPv6-adress, till exempel 8.8.8.8.';
+  } else if (type === 'DNSBL') {
+    name = ipv4Parts(input)?.join('.');
+    error = 'Ange en giltig IPv4-adress, till exempel 8.8.8.8.';
+  } else {
+    name = normalizeDomain(input);
+    error = 'Ange ett giltigt domännamn, till exempel example.com.';
+  }
+
+  if (name) return { input, name, type, resolverKey, resolver: resolvers[resolverKey] };
+
+  const inputError = byId('inputError');
+  domainInput.setAttribute('aria-invalid', 'true');
+  inputError.hidden = false;
+  inputError.textContent = error;
+  domainInput.focus();
   return null;
 }
 
-// Check IP on a given DNSBL
-async function checkIpOnDnsbl(ipAddress, dnsblHost) {
-  const reversedIp = reverseIpForDnsbl(ipAddress);
-  if (!reversedIp) {
-    return { status: 'error', message: 'Invalid or unsupported IP for DNSBL (must be IPv4)' };
-  }
-  const queryDomain = `${reversedIp}.${dnsblHost}`;
-  // buildDnsQueryUrl uses the currently selected resolver by reading it from the dropdown
-  const url = buildDnsQueryUrl(queryDomain, 'A');
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  resetInputError();
+  const query = readQuery();
+  if (!query) return;
+
+  const id = ++requestId;
+  lastResult = null;
+  exportButton.hidden = true;
+  setBusy(true);
+  renderResult({ query }, 'Väntar på svar …', '');
 
   try {
-    const response = await fetch(url, { headers: { 'Accept': 'application/dns-json' } });
-    if (!response.ok) {
-      return { status: 'error', message: `DNSBL DoH query failed for ${queryDomain} - HTTP ${response.status}` };
-    }
-    const data = await response.json();
-    const records = parseDnsAnswer(data); // Use existing parseDnsAnswer
+    if (query.type === 'DNSBL') {
+      const result = await lookupBlocklist(query);
+      if (id !== requestId) return;
 
-    if (records.length > 0) {
-      // For SORBS, specific 127.0.0.X IPs indicate type of listing.
-      return { status: 'listed', ip: ipAddress, dnsbl: dnsblHost, details: records.map(r => r.data).join(', ') };
+      const message = query.name === DNSBL_TEST_IP
+        ? 'SpamCops testadress är listad. Kontrollen fungerar.'
+        : result.listed ? 'IP-adressen är listad hos SpamCop.' : 'IP-adressen är inte listad hos SpamCop.';
+      renderResult({ query, ...result }, message, '');
     } else {
-      // This covers NXDOMAIN (empty Answer section) or other cases where no relevant records are found
-      return { status: 'notlisted', ip: ipAddress, dnsbl: dnsblHost };
+      const result = await lookupDns(query);
+      if (id !== requestId) return;
+
+      const message = describeDnsResult(query, result.reply);
+      lastResult = { ...result, query, message };
+      renderResult(lastResult, message, '', result.reply.answers);
+      exportButton.hidden = false;
+      saveLookup(query);
     }
-  } catch (error) { // Network errors or JSON parsing errors
-    // console.error(`DNSBL check error for ${queryDomain}:`, error);
-    return { status: 'error', message: `Network or parsing error checking ${dnsblHost}: ${error.message}` };
+  } catch (error) {
+    if (id === requestId) renderResult({ query }, error.message, 'error');
+  } finally {
+    if (id === requestId) setBusy(false);
   }
+});
+
+exportButton.addEventListener('click', () => {
+  if (!lastResult) return;
+  const { query, reply, message, cached, duration } = lastResult;
+  const rows = [
+    `DNS-uppslag – ${query.input}`,
+    `Posttyp: ${query.type}`,
+    `Resolver: ${query.resolver.name}`,
+    cached ? 'Från cache' : `Svarstid: ${duration} ms`,
+    ...(reply.authenticated ? ['DNSSEC-validerat'] : []),
+    '',
+    ...(message ? [message] : []),
+    ...reply.answers.map(record => `${record.name}\t${record.ttl}\tIN\t${typeNames[record.type] ?? `TYPE${record.type}`}\t${record.data}`)
+  ];
+  const url = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' }));
+  const link = element('a');
+  link.href = url;
+  link.download = `dns-${query.name}-${query.type}.txt`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+for (const button of modeButtons) button.addEventListener('click', () => setMode(button.dataset.mode));
+for (const button of document.querySelectorAll('[data-query]')) {
+  button.addEventListener('click', () => {
+    domainInput.value = button.dataset.query;
+    if (button.dataset.type) typeSelect.value = button.dataset.type;
+    updateInput();
+    form.requestSubmit();
+  });
 }
 
-// Handle the blacklist check button click
-async function handleBlacklistCheck() {
-  const domainInputEl = getEl('domainInput');
-  const ipToCheck = domainInputEl.value.trim();
-  const blacklistResultsEl = getEl('blacklistResults');
-  blacklistResultsEl.innerHTML = ''; // Clear previous results
-
-  if (!isIPv4(ipToCheck)) {
-    blacklistResultsEl.appendChild(createListItem('Please enter a valid IPv4 address to check.'));
-    return;
+domainInput.addEventListener('input', resetInputError);
+typeSelect.addEventListener('change', updateInput);
+byId('clearHistory').addEventListener('click', () => {
+  if (confirm('Vill du rensa din lokala sökhistorik?')) {
+    updateHistory([]);
+    domainInput.focus({ preventScroll: true });
   }
-
-  const blacklistButton = getEl('blacklistBtn');
-  toggleLoading(true, blacklistButton);
-
-  const dnsblToTest = 'dnsbl.sorbs.net';
-  const result = await checkIpOnDnsbl(ipToCheck, dnsblToTest);
-
-  let message = `${ipToCheck} on ${dnsblToTest}: `;
-  if (result.status === 'listed') {
-    message += `LISTED (Details: ${result.details})`;
-  } else if (result.status === 'notlisted') {
-    message += 'Not Listed';
-  } else { // error
-    message += `Error - ${result.message}`;
-  }
-  blacklistResultsEl.appendChild(createListItem(message));
-
-  toggleLoading(false, blacklistButton);
-}
-
-// Format current DNS results for export
-function formatResultsForExport() {
-  const domain = getEl('domainInput').value.trim();
-  const recordTypeEl = getEl('typeSelect');
-  const recordType = recordTypeEl.value; // Get value, not the element itself
-  const resolverEl = getEl('resolverSelect');
-  const resolverName = resolverEl.options[resolverEl.selectedIndex].text;
-  const resultsList = getEl('results');
-  const items = resultsList.getElementsByTagName('li');
-
-  // Check if there's anything to export (e.g. results are present, or at least a domain was typed)
-  // If items.length is 0 but domain is filled, we might still want to export the query parameters.
-  // The condition `(items.length === 0 && !domain)` means "nothing to export if no results AND no domain"
-  // Let's change to: if no domain and no items, then nothing. Otherwise, export what we have.
-  if (!domain && items.length === 0) {
-    return null; // Nothing to export
-  }
-
-  let outputText = `DNS Query Export:
-`;
-  outputText += `------------------------------------
-`;
-  outputText += `Domain/IP: ${domain || 'N/A'}
-`;
-  outputText += `Record Type: ${recordType || 'N/A'}
-`;
-  outputText += `Resolver: ${resolverName || 'N/A'}
-`;
-  outputText += `------------------------------------
-
-`;
-
-  if (items.length === 0) {
-    outputText += "No results found for this query.
-";
-  } else {
-    for (let i = 0; i < items.length; i++) {
-      outputText += items[i].textContent + '\n';
-    }
-  }
-  return outputText;
-}
-
-// Trigger a file download
-function triggerDownload(textData, filename) {
-  if (!textData) return;
-
-  const blob = new Blob([textData], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-// Handle the export results button click
-function handleExportResults() {
-  const textData = formatResultsForExport();
-  if (textData) {
-    // Sanitize domain for filename: replace non-alphanumeric (plus ._ -) with underscore
-    const domain = getEl('domainInput').value.trim().replace(/[^a-z0-9_.-]/gi, '_') || 'export';
-    const recordType = getEl('typeSelect').value || 'data';
-    const filename = `dns_results_${domain}_${recordType}.txt`;
-    triggerDownload(textData, filename);
-  } else {
-    // console.log("No data to export."); // Optional: feedback to user
-  }
-}
+});
+renderHistory();
+updateInput();
