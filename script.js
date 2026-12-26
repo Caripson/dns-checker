@@ -5,7 +5,7 @@ const resolvers = {
 const DNS_TYPES = Object.freeze({ A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33 });
 const typeNames = Object.fromEntries(Object.entries(DNS_TYPES).map(([name, code]) => [code, name]));
 const statusNames = { 1: 'FORMERR', 2: 'SERVFAIL', 3: 'NXDOMAIN', 4: 'NOTIMP', 5: 'REFUSED' };
-const HISTORY_KEY = 'dnsQueryHistory';
+const historyStorage = window.pageStorage;
 const MAX_HISTORY = 20;
 const DNSBL_ZONE = 'bl.spamcop.net';
 const DNSBL_TEST_IP = '127.0.0.2';
@@ -83,6 +83,8 @@ async function fetchJson(url, accept) {
     const response = await fetch(url, {
       headers: { Accept: accept },
       signal: controller.signal,
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
       cache: 'no-store'
     });
     if (!response.ok) throw new Error(`Tjänsten svarade med HTTP ${response.status}.`);
@@ -173,7 +175,7 @@ async function lookupBlocklist(query) {
 
 function readHistory() {
   try {
-    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
+    const saved = JSON.parse(historyStorage?.read() ?? '[]');
     return Array.isArray(saved) ? saved.filter(item => item &&
       typeof item.domain === 'string' && Object.hasOwn(DNS_TYPES, item.type) &&
       typeof item.timestamp === 'string' && Number.isFinite(Date.parse(item.timestamp))
@@ -181,17 +183,6 @@ function readHistory() {
   } catch {
     return [];
   }
-}
-
-function updateHistory(items) {
-  history = items;
-  try {
-    if (history.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
-    else localStorage.removeItem(HISTORY_KEY);
-  } catch {
-    // Keep an in-memory history if storage is unavailable or full.
-  }
-  renderHistory();
 }
 
 function renderHistory() {
@@ -234,12 +225,19 @@ function renderHistory() {
   }
 }
 
-function saveLookup(query) {
-  const entry = { domain: query.input, type: query.type, resolverName: query.resolver.name, timestamp: new Date().toISOString() };
+function saveLookup(query, remember) {
+  // Never save credentials, paths or query strings from a pasted URL.
+  const domain = query.type === 'PTR' ? query.input : query.name;
+  const entry = { domain, type: query.type, resolverName: query.resolver.name, timestamp: new Date().toISOString() };
+  if (!remember || !historyStorage?.allowed) entry.temporary = true;
   const older = history.filter(item =>
     item.domain !== entry.domain || item.type !== entry.type || item.resolverName !== entry.resolverName
   );
-  updateHistory([entry, ...older].slice(0, MAX_HISTORY));
+  history = [entry, ...older].slice(0, MAX_HISTORY);
+  if (!entry.temporary) {
+    historyStorage.write(JSON.stringify(history.filter(item => !item.temporary)));
+  }
+  renderHistory();
 }
 
 function resetInputError() {
@@ -396,6 +394,7 @@ form.addEventListener('submit', async event => {
   if (!query) return;
 
   const id = ++requestId;
+  const remember = historyStorage?.allowed;
   lastResult = null;
   exportButton.hidden = true;
   setBusy(true);
@@ -418,7 +417,7 @@ form.addEventListener('submit', async event => {
       lastResult = { ...result, query, message };
       renderResult(lastResult, message, '', result.reply.answers);
       exportButton.hidden = false;
-      saveLookup(query);
+      saveLookup(query, remember);
     }
   } catch (error) {
     if (id === requestId) renderResult({ query }, error.message, 'error');
@@ -464,9 +463,25 @@ domainInput.addEventListener('input', resetInputError);
 typeSelect.addEventListener('change', updateInput);
 byId('clearHistory').addEventListener('click', () => {
   if (confirm('Vill du rensa din lokala sökhistorik?')) {
-    updateHistory([]);
+    history = [];
+    historyStorage?.clear();
+    renderHistory();
     domainInput.focus({ preventScroll: true });
   }
 });
+if (historyStorage) {
+  byId('storageLink').hidden = false;
+  window.addEventListener('storagechoice', ({ detail }) => {
+    if (detail.previous === true && !detail.choice) history = [];
+    if (detail.choice && !detail.userAction) history = readHistory();
+    renderHistory();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === 'dnsQueryHistory' && historyStorage.allowed) {
+      history = readHistory();
+      renderHistory();
+    }
+  });
+}
 renderHistory();
 updateInput();

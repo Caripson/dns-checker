@@ -9,8 +9,10 @@
   <link rel="canonical" href="https://caripson.github.io/dns-checker/">
   <meta name="theme-color" content="#f6f7f2">
   <title>DNS Checker – slå upp DNS-poster och kontrollera IP-adresser</title>
-  <link rel="stylesheet" href="style.css?v=2">
-  <script src="script.js?v=2" defer></script>
+  <link rel="stylesheet" href="style.css?v=3">
+  <script src="cookieconsent-core.js" defer></script>
+  <script src="storage-choice.js" data-item="dnsQueryHistory" defer></script>
+  <script src="script.js?v=3" defer></script>
 </head>
 <body>
   <header class="site-header">
@@ -134,6 +136,21 @@
           </div>
           <p id="historyEmpty">Dina senaste DNS-uppslag visas här.</p>
           <ul id="historyList" class="history-list" hidden></ul>
+          <div class="history-settings" id="lagring" data-storage-choice hidden tabindex="-1">
+            <h3 id="storage-heading">Spara historik mellan besök?</h3>
+            <p id="storage-description">Med ditt ja sparar DNS Checker upp till 20 nya uppslag i den här webbläsaren i 180 dagar. Du kan ändra dig här när som helst.</p>
+            <div class="storage-buttons" role="group" aria-labelledby="storage-heading" aria-describedby="storage-description">
+              <button type="button" data-allow="no">Nej tack</button>
+              <button type="button" data-allow="yes">Ja, spara</button>
+            </div>
+            <p data-storage-error role="status" hidden>Webbläsaren kunde inte spara ändringen. Du kan fortfarande göra uppslag.</p>
+            <details>
+              <summary>Om lokal lagring</summary>
+              <p>Utan samtycke försvinner historiken när du laddar om eller stänger sidan. Med samtycke sparas domännamn eller IP-adress, posttyp, resolver och tid i webbläsarens lokala lagring.</p>
+              <p>Vi kommer ihåg ditt ja eller nej i 180 dagar. Väljer du nej raderas sparad historik. Rensa tar bort historiken utan att ändra ditt val.</p>
+              <p>Historiklistan skickas inte vidare. Vid varje nytt uppslag får den valda resolvern din fråga.</p>
+            </details>
+          </div>
         </section>
         <section class="help-card" aria-labelledby="resolver-heading">
           <span class="help-icon" aria-hidden="true">i</span>
@@ -177,6 +194,7 @@
   <footer class="site-footer">
     <div class="shell footer-inner">
       <span>DNS Checker av Johan Caripson</span>
+      <a href="#lagring" id="storageLink" hidden>Lagringsinställningar</a>
       <a href="https://github.com/Caripson/dns-checker">Källkod på GitHub <span aria-hidden="true">↗</span></a>
     </div>
   </footer>

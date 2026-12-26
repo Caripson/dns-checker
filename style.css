@@ -148,6 +148,15 @@ nav a:hover, .footer-inner a:hover { color: var(--green); text-decoration: under
 .sidebar { display: grid; gap: 1rem; }
 .history-card, .help-card { padding: 1.1rem 1.2rem; }
 .history-card > p { margin-top: .52rem; }
+.history-settings { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .9rem; scroll-margin-top: 1.5rem; }
+.history-settings h3 { font-size: .9rem; letter-spacing: -.015em; }
+.history-settings p { margin-top: .45rem; color: var(--muted); line-height: 1.5; font-size: .81rem; }
+.storage-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: .55rem; margin-block: .85rem .65rem; }
+.storage-buttons button { min-height: 42px; border: 1px solid var(--green); border-radius: 8px; background: var(--surface); color: var(--green); font-size: .84rem; font-weight: 700; }
+.storage-buttons button:hover { background: var(--soft); }
+.storage-buttons button[aria-pressed="true"] { background: var(--green); color: white; }
+.history-settings summary { padding-block: .32rem; cursor: pointer; color: var(--green); font-size: .79rem; font-weight: 650; }
+.history-settings [data-storage-error] { color: var(--danger); margin-bottom: .6rem; }
 .history-list { display: grid; max-height: 15.75rem; overflow: auto; list-style: none; margin: .55rem -.25rem -.1rem; padding: .1rem .25rem; }
 .history-list li + li { border-top: 1px solid #e6ede7; }
 .history-list button { display: flex; justify-content: space-between; align-items: center; gap: .6rem; text-align: left; padding: .54rem .05rem; width: 100%; background: none; border: none; color: var(--ink); }
@@ -178,7 +187,7 @@ nav a:hover, .footer-inner a:hover { color: var(--green); text-decoration: under
 .guide-notes h3 { font-size: .96rem; }
 .guide-notes p { color: var(--muted); font-size: .84rem; line-height: 1.55; margin-top: .36rem; }
 .site-footer { border-top: 1px solid var(--line); }
-.footer-inner { min-height: 64px; color: var(--muted); font-size: .85rem; font-weight: 650; }
+.footer-inner { min-height: 64px; padding-block: 1rem; flex-wrap: wrap; color: var(--muted); font-size: .85rem; font-weight: 650; }
 
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 
